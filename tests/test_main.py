@@ -1069,3 +1069,147 @@ def test_deactivate_expired_link_still_works():
     r = client.delete("/api/links/deactivate-expired")
     assert r.status_code == 200
     assert r.json()["active"] is False
+
+
+def _list_all_mine(prefix: str, per_page: int = 100):
+    """Collect every link whose short_code starts with prefix, in order.
+
+    The database is shared across tests, so the listing is filtered to
+    this test's own links. Pages are walked until total_pages is reached.
+    """
+    mine = []
+    page = 1
+    while True:
+        r = client.get("/api/links", params={"page": page, "per_page": per_page})
+        assert r.status_code == 200
+        body = r.json()
+        mine.extend(
+            link for link in body["links"] if link["short_code"].startswith(prefix)
+        )
+        if page >= body["total_pages"]:
+            return mine, body
+        page += 1
+
+
+def test_list_links_returns_newest_first():
+    aliases = [f"list-new-{i}" for i in range(3)]
+    for alias in aliases:
+        r = client.post(
+            "/api/shorten",
+            json={
+                "url": f"https://example.com/{alias}",
+                "custom_alias": alias,
+            },
+        )
+        assert r.status_code == 200
+
+    mine, body = _list_all_mine("list-new-")
+    assert [link["short_code"] for link in mine] == list(reversed(aliases))
+    assert all(link["long_url"].startswith("https://example.com/list-new-") for link in mine)
+    assert all(link["clicks"] == 0 for link in mine)
+    assert all(link["active"] is True for link in mine)
+    assert all(link["expires_at"] is None for link in mine)
+    assert body["total"] >= 3
+    assert body["page"] == 1
+    assert body["per_page"] == 100
+
+
+def test_list_links_paginates():
+    aliases = [f"list-page-{i}" for i in range(5)]
+    for alias in aliases:
+        r = client.post(
+            "/api/shorten",
+            json={
+                "url": f"https://example.com/{alias}",
+                "custom_alias": alias,
+            },
+        )
+        assert r.status_code == 200
+
+    # Walk the pages two at a time, collecting only this test's links.
+    # The page size applies to the whole table, so a page may hold fewer
+    # than two of mine; what matters is that every one of mine shows up
+    # exactly once, in newest-first order, across the pages.
+    mine, _ = _list_all_mine("list-page-", per_page=2)
+    assert [link["short_code"] for link in mine] == list(reversed(aliases))
+
+    first = client.get("/api/links", params={"page": 1, "per_page": 2})
+    assert first.status_code == 200
+    assert first.json()["page"] == 1
+    assert first.json()["per_page"] == 2
+    assert len(first.json()["links"]) == 2
+    assert first.json()["total_pages"] >= 1
+    assert first.json()["total"] >= 5
+
+    # A page past the end returns an empty list, not an error.
+    far = client.get(
+        "/api/links", params={"page": first.json()["total_pages"] + 1, "per_page": 2}
+    )
+    assert far.status_code == 200
+    assert far.json()["links"] == []
+
+
+def test_list_links_default_page_size_and_validation():
+    r = client.get("/api/links")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["page"] == 1
+    assert body["per_page"] == 20
+    assert len(body["links"]) <= 20
+
+    assert client.get("/api/links", params={"page": 0}).status_code == 422
+    assert client.get("/api/links", params={"per_page": 0}).status_code == 422
+    assert client.get("/api/links", params={"per_page": 101}).status_code == 422
+
+
+def test_list_links_includes_deactivated_and_expired():
+    r = client.post(
+        "/api/shorten",
+        json={
+            "url": "https://example.com/list-dead",
+            "custom_alias": "list-dead",
+        },
+    )
+    assert r.status_code == 200
+    assert client.delete("/api/links/list-dead").status_code == 200
+
+    r = client.post(
+        "/api/shorten",
+        json={
+            "url": "https://example.com/list-old",
+            "custom_alias": "list-old",
+            "expires_in_seconds": 3600,
+        },
+    )
+    assert r.status_code == 200
+    past = (datetime.now(timezone.utc) - timedelta(seconds=60)).isoformat()
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        "UPDATE urls SET expires_at = ? WHERE custom_alias = ?",
+        (past, "list-old"),
+    )
+    conn.commit()
+    conn.close()
+
+    mine, _ = _list_all_mine("list-")
+    by_code = {link["short_code"]: link for link in mine}
+    assert by_code["list-dead"]["active"] is False
+    assert by_code["list-old"]["active"] is True
+    assert by_code["list-old"]["expires_at"] == past
+
+
+def test_list_links_shows_clicks_and_generated_code():
+    r = client.post(
+        "/api/shorten", json={"url": "https://example.com/list-clicks"}
+    )
+    assert r.status_code == 200
+    code = r.json()["short_code"]
+    for _ in range(2):
+        client.get(f"/{code}", follow_redirects=False)
+
+    r = client.get("/api/links", params={"page": 1, "per_page": 100})
+    assert r.status_code == 200
+    by_code = {link["short_code"]: link for link in r.json()["links"]}
+    assert by_code[code]["clicks"] == 2
+    assert by_code[code]["long_url"] == "https://example.com/list-clicks"
+    assert by_code[code]["active"] is True

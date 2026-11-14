@@ -5,7 +5,7 @@ The point is not just a working shortener, it's the design decisions, trade-offs
 and measurements recorded along the way, so you can talk about them in an interview.
 
 **Status:** In progress, one feature per day, pushed daily.
-Day 10 is done (Nov 13, 2026). The project is finished when every item below is
+Day 11 is done (Nov 14, 2026). The project is finished when every item below is
 checked off, which should be around Nov 19, 2026 if no day is missed.
 
 ## What it does so far
@@ -31,6 +31,10 @@ checked off, which should be around Nov 19, 2026 if no day is missed.
 - `DELETE /api/links/{code}`, deactivates a link (soft delete). The link
   then returns 410 Gone on redirect and stats, is left out of top links,
   and shortening the same URL again creates a fresh link
+- `GET /api/links`, lists every link, newest first, paginated with
+  `page` and `per_page` query params, default 20 per page, max 100;
+  each entry carries short_code, long_url, clicks, active and expires_at,
+  and the response carries total and total_pages
 
 ## Stack
 Python, FastAPI, SQLite (for now; a caching layer arrives in Week 2).
@@ -57,7 +61,7 @@ pytest
 - [x] Day 8, Per-day click counts endpoint (Nov 11)
 - [x] Day 9, Top links endpoint (Nov 12)
 - [x] Day 10, Deactivate / delete a link (Nov 13)
-- [ ] Day 11, List links with pagination
+- [x] Day 11, List links with pagination (Nov 14)
 - [ ] Day 12, URL validation hardening + extra tests
 - [ ] Day 13, Analytics summary endpoint (totals, top link)
 - [ ] Day 14, Cache TTL + invalidation on delete
@@ -144,4 +148,16 @@ pytest
   redirect entries (under both the alias and the generated code) are
   evicted on delete, so the link stops working at once; the cache TTL
   that Day 14 adds is separate from this invalidation.
+- List links: one `SELECT ... ORDER BY id DESC LIMIT ? OFFSET ?` plus a
+  `COUNT(*)` for the total, so the response can carry total and
+  total_pages for client-side paging. Newest first means ordering by
+  row id descending, since ids are assigned in creation order. The
+  listing covers every link, live, expired and deactivated, because it
+  is the management view of the table; each entry carries active and
+  expires_at, so the caller can tell a live link from a dead one
+  without a second request. Offset pagination is simple and fits a
+  table of this size, but it drifts if rows are inserted or deleted
+  between pages; cursor pagination is the next step once the table
+  grows. The default page size is 20 and the max is 100, and a page
+  past the end returns an empty list instead of an error.
 

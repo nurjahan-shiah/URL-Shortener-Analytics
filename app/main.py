@@ -9,6 +9,7 @@ Day 8: per-day click counts endpoint, click events grouped by UTC date.
 Day 9: top links endpoint, most-clicked live links first.
 Day 10: deactivate / delete a link, soft delete, redirect and stats
 return 410 afterwards.
+Day 11: list links with pagination, newest first.
 
 Storage is SQLite, created next to this module as urls.db on first run.
 Short codes are base62 of the row id: simple and collision-free.
@@ -422,6 +423,61 @@ def deactivate_link(code: str):
         "long_url": row[1],
         "clicks": row[2],
         "active": False,
+    }
+
+
+# List links: how many links to return per page when the caller does not
+# pass per_page, and the most a caller may ask for in one page. A 100 cap
+# keeps one request from forcing a huge response.
+LIST_LINKS_DEFAULT_PER_PAGE = 20
+LIST_LINKS_MAX_PER_PAGE = 100
+
+
+@app.get("/api/links")
+def list_links(
+    page: int = Query(default=1, ge=1),
+    per_page: int = Query(
+        default=LIST_LINKS_DEFAULT_PER_PAGE, ge=1, le=LIST_LINKS_MAX_PER_PAGE
+    ),
+):
+    """Return all links, newest first, one page at a time.
+
+    The listing covers every link, live, expired and deactivated alike,
+    since it is the management view of the table rather than a redirect
+    path. Each entry carries active and expires_at, so the caller can
+    tell a live link from a dead one without a second request. The total
+    and total_pages fields let a client page through the whole table.
+    Newest first means ordering by row id descending: ids are assigned
+    in creation order, so the newest link has the highest id. A page
+    outside the data is not an error, it returns an empty links list.
+    A page below 1 or a per_page outside 1 to 100 returns 422.
+    """
+    conn = _db()
+    total = conn.execute("SELECT COUNT(*) FROM urls").fetchone()[0]
+    total_pages = (total + per_page - 1) // per_page if total else 0
+    offset = (page - 1) * per_page
+    rows = conn.execute(
+        "SELECT id, long_url, clicks, custom_alias, expires_at, is_active "
+        "FROM urls ORDER BY id DESC LIMIT ? OFFSET ?",
+        (per_page, offset),
+    ).fetchall()
+    conn.close()
+    links = [
+        {
+            "short_code": row[3] if row[3] is not None else _encode(row[0]),
+            "long_url": row[1],
+            "clicks": row[2],
+            "active": row[5] == 1,
+            "expires_at": row[4],
+        }
+        for row in rows
+    ]
+    return {
+        "total": total,
+        "page": page,
+        "per_page": per_page,
+        "total_pages": total_pages,
+        "links": links,
     }
 
 

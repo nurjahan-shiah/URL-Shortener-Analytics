@@ -10,6 +10,8 @@ Day 9: top links endpoint, most-clicked live links first.
 Day 10: deactivate / delete a link, soft delete, redirect and stats
 return 410 afterwards.
 Day 11: list links with pagination, newest first.
+Day 12: URL validation hardening, reject unsafe or unusable targets
+with 422 before any row is written.
 
 Storage is SQLite, created next to this module as urls.db on first run.
 Short codes are base62 of the row id: simple and collision-free.
@@ -21,6 +23,7 @@ link avoids a database lookup. The database stays the source of truth:
 clicks are still incremented in SQLite on every redirect, and stats
 always read click counts from the database, never from the cache.
 """
+import ipaddress
 import re
 import sqlite3
 import time
@@ -30,7 +33,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel, Field, HttpUrl
+from pydantic import BaseModel, Field, HttpUrl, field_validator
 
 DB_PATH = Path(__file__).parent / "urls.db"
 _ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -284,12 +287,90 @@ def _lookup_row(conn, code: str):
     return row
 
 
+# URL validation hardening (Day 12): the longest URL a caller may
+# shorten, and the hostnames that are never accepted. The checks run as a
+# Pydantic field validator, so a bad URL is rejected with 422 before the
+# handler runs, before the rate limiter runs, and before any row is
+# written. The aim is to stop the shortener being used as an open
+# redirect to a private network or a lookalike login page.
+MAX_URL_LENGTH = 2048
+_BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".lan")
+_HOST_LABEL_RE = re.compile(r"^[a-z0-9-]+$")
+
+
+def _validate_url(value: HttpUrl) -> HttpUrl:
+    """Reject URLs that are unsafe or unusable as a redirect target.
+
+    Pydantic's HttpUrl already rejects a missing scheme, a non-http(s)
+    scheme and a malformed URL, so this adds the checks it does not do:
+    no embedded credentials (a phishing classic), no localhost or
+    internal suffix, no private, loopback, link-local, reserved or
+    multicast IP literal, no bare hostname with no dot, and no hostname
+    with an empty, overlong, badly formed or all-numeric final label.
+    A public IP literal is allowed: it is a real destination, just not
+    a name. The length cap keeps one absurd URL from bloating the row.
+    """
+    url_str = str(value)
+    if len(url_str) > MAX_URL_LENGTH:
+        raise ValueError(
+            f"URL must be at most {MAX_URL_LENGTH} characters"
+        )
+    if value.username is not None or value.password is not None:
+        raise ValueError("URLs with embedded credentials are not allowed")
+    host = value.host
+    if not host:
+        raise ValueError("URL must have a host")
+    if host == "localhost" or host.endswith(_BLOCKED_HOST_SUFFIXES):
+        raise ValueError("URLs pointing at local hosts are not allowed")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        if (
+            not ip.is_global
+            or ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_reserved
+            or ip.is_multicast
+            or ip.is_unspecified
+        ):
+            raise ValueError(
+                "URLs pointing at private or reserved addresses "
+                "are not allowed"
+            )
+        return value
+    if "." not in host:
+        raise ValueError("Hostname must contain a dot")
+    labels = host.split(".")
+    if len(host) > 253 or any(
+        label == ""
+        or len(label) > 63
+        or not _HOST_LABEL_RE.match(label)
+        or label.startswith("-")
+        or label.endswith("-")
+        for label in labels
+    ):
+        raise ValueError("Invalid hostname")
+    if not any(ch.isalpha() for ch in labels[-1]):
+        raise ValueError(
+            "Hostname must end in a top-level domain with a letter"
+        )
+    return value
+
+
 class ShortenRequest(BaseModel):
     url: HttpUrl
     custom_alias: str | None = Field(
         default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$"
     )
     expires_in_seconds: int | None = Field(default=None, gt=0)
+
+    @field_validator("url", mode="after")
+    @classmethod
+    def _check_url(cls, value: HttpUrl) -> HttpUrl:
+        return _validate_url(value)
 
 
 @app.post("/api/shorten")

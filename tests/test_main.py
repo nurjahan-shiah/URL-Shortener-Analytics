@@ -1213,3 +1213,118 @@ def test_list_links_shows_clicks_and_generated_code():
     assert by_code[code]["clicks"] == 2
     assert by_code[code]["long_url"] == "https://example.com/list-clicks"
     assert by_code[code]["active"] is True
+
+
+# Day 12: URL validation hardening.
+
+
+def test_shorten_rejects_non_http_schemes():
+    for bad_url in [
+        "ftp://example.com/file.txt",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "mailto:someone@example.com",
+    ]:
+        r = client.post("/api/shorten", json={"url": bad_url})
+        assert r.status_code == 422, bad_url
+
+
+def test_shorten_rejects_malformed_urls():
+    for bad_url in [
+        "not-a-url",
+        "example.com/page",
+        "https://",
+        "https://exa mple.com/page",
+        "",
+    ]:
+        r = client.post("/api/shorten", json={"url": bad_url})
+        assert r.status_code == 422, bad_url
+
+
+def test_shorten_rejects_credentials_in_url():
+    r = client.post(
+        "/api/shorten",
+        json={"url": "https://user:secret@example.com/page"},
+    )
+    assert r.status_code == 422
+
+    r = client.post(
+        "/api/shorten", json={"url": "https://user@example.com/page"}
+    )
+    assert r.status_code == 422
+
+
+def test_shorten_rejects_private_and_loopback_hosts():
+    for bad_url in [
+        "http://localhost/page",
+        "http://localhost:8000/page",
+        "http://127.0.0.1/page",
+        "http://10.0.0.5/page",
+        "http://172.16.0.1/page",
+        "http://192.168.1.1/page",
+        "http://169.254.1.1/page",
+        "http://0.0.0.0/page",
+        "http://[::1]/page",
+        "http://[fe80::1]/page",
+    ]:
+        r = client.post("/api/shorten", json={"url": bad_url})
+        assert r.status_code == 422, bad_url
+
+
+def test_shorten_rejects_bare_and_internal_hostnames():
+    for bad_url in [
+        "https://example",
+        "https://printer.local/page",
+        "https://host.internal/page",
+        "https://intranet.lan/page",
+        "https://foo_bar.example.com/page",
+        "https://example.123/page",
+        "https://-bad.example.com/page",
+        "https://example.com./page",
+    ]:
+        r = client.post("/api/shorten", json={"url": bad_url})
+        assert r.status_code == 422, bad_url
+
+
+def test_shorten_rejects_overlong_url():
+    long_url = "https://example.com/" + "a" * 2030
+    assert len(long_url) > 2048
+    r = client.post("/api/shorten", json={"url": long_url})
+    assert r.status_code == 422
+
+
+def test_shorten_accepts_valid_public_urls():
+    for good_url in [
+        "https://example.com/valid-public",
+        "https://sub.example.com:8443/path?query=1",
+        "http://example.org/page",
+        "https://8.8.8.8/public-ip",
+        "https://EXAMPLE.com/upper-host",
+    ]:
+        r = client.post("/api/shorten", json={"url": good_url})
+        assert r.status_code == 200, good_url
+
+
+def test_rejected_url_creates_no_link():
+    conn = sqlite3.connect(DB_PATH)
+    before = conn.execute("SELECT COUNT(*) FROM urls").fetchone()[0]
+    conn.close()
+
+    r = client.post("/api/shorten", json={"url": "http://192.168.1.1/secret"})
+    assert r.status_code == 422
+
+    conn = sqlite3.connect(DB_PATH)
+    after = conn.execute("SELECT COUNT(*) FROM urls").fetchone()[0]
+    conn.close()
+    assert after == before
+
+
+def test_invalid_urls_do_not_consume_rate_limit():
+    for _ in range(10):
+        r = client.post("/api/shorten", json={"url": "http://localhost/blocked"})
+        assert r.status_code == 422
+
+    r = client.post(
+        "/api/shorten", json={"url": "https://example.com/rate-limit-kept"}
+    )
+    assert r.status_code == 200

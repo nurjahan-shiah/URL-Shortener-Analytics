@@ -5,11 +5,16 @@ The point is not just a working shortener, it's the design decisions, trade-offs
 and measurements recorded along the way, so you can talk about them in an interview.
 
 **Status:** In progress, one feature per day, pushed daily.
-Day 11 is done (Nov 14, 2026). The project is finished when every item below is
+Day 12 is done (Nov 15, 2026). The project is finished when every item below is
 checked off, which should be around Nov 19, 2026 if no day is missed.
 
 ## What it does so far
 - `POST /api/shorten`, takes a long URL, returns a short code
+- `POST /api/shorten` rejects unsafe targets with 422: non-http(s)
+  schemes, embedded credentials, localhost and internal hostnames,
+  private or reserved IP literals, bare hostnames and URLs over
+  2048 characters, and a rejected URL creates no row and consumes
+  no rate-limit quota
 - `POST /api/shorten` with `custom_alias`, takes a user-chosen code instead
 - `POST /api/shorten` with `expires_in_seconds`, sets a lifetime for the link
 - `POST /api/shorten` for a URL that already has a live link returns the
@@ -62,7 +67,7 @@ pytest
 - [x] Day 9, Top links endpoint (Nov 12)
 - [x] Day 10, Deactivate / delete a link (Nov 13)
 - [x] Day 11, List links with pagination (Nov 14)
-- [ ] Day 12, URL validation hardening + extra tests
+- [x] Day 12, URL validation hardening + extra tests (Nov 15)
 - [ ] Day 13, Analytics summary endpoint (totals, top link)
 - [ ] Day 14, Cache TTL + invalidation on delete
 - [ ] Day 15, Load-test script + real benchmark numbers
@@ -148,6 +153,20 @@ pytest
   redirect entries (under both the alias and the generated code) are
   evicted on delete, so the link stops working at once; the cache TTL
   that Day 14 adds is separate from this invalidation.
+- URL validation: `POST /api/shorten` rejects unsafe targets with 422
+  before the handler runs, so a rejected URL creates no row and consumes
+  no rate-limit quota. Pydantic's `HttpUrl` already rejects a missing or
+  non-http(s) scheme and a malformed URL; the extra validator adds what
+  it does not check: no embedded credentials (`user:pass@host`, a
+  phishing classic), no `localhost` or `.local`/`.internal`/`.lan`
+  suffix, no private, loopback, link-local, reserved or multicast IP
+  literal (checked with `ipaddress`, a public IP literal is still
+  allowed), no bare hostname with no dot, and no hostname with an empty,
+  overlong, badly formed or all-numeric final label. URLs are capped at
+  2048 characters. The checks are deliberately DNS-free, they judge the
+  literal host, so a public hostname that resolves to a private address
+  (DNS rebinding) is still a gap, and the honest fix is resolving and
+  re-checking at redirect time, which is a bigger change than one day.
 - List links: one `SELECT ... ORDER BY id DESC LIMIT ? OFFSET ?` plus a
   `COUNT(*)` for the total, so the response can carry total and
   total_pages for client-side paging. Newest first means ordering by

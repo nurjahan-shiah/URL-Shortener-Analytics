@@ -5,7 +5,7 @@ The point is not just a working shortener, it's the design decisions, trade-offs
 and measurements recorded along the way, so you can talk about them in an interview.
 
 **Status:** In progress, one feature per day, pushed daily.
-Day 12 is done (Nov 15, 2026). The project is finished when every item below is
+Day 13 is done (Nov 16, 2026). The project is finished when every item below is
 checked off, which should be around Nov 19, 2026 if no day is missed.
 
 ## What it does so far
@@ -40,6 +40,9 @@ checked off, which should be around Nov 19, 2026 if no day is missed.
   `page` and `per_page` query params, default 20 per page, max 100;
   each entry carries short_code, long_url, clicks, active and expires_at,
   and the response carries total and total_pages
+- `GET /api/stats/summary`, overall analytics in one call: total links,
+  live links, total clicks, and the most-clicked live link (null when
+  there is no live link)
 
 ## Stack
 Python, FastAPI, SQLite (for now; a caching layer arrives in Week 2).
@@ -68,7 +71,7 @@ pytest
 - [x] Day 10, Deactivate / delete a link (Nov 13)
 - [x] Day 11, List links with pagination (Nov 14)
 - [x] Day 12, URL validation hardening + extra tests (Nov 15)
-- [ ] Day 13, Analytics summary endpoint (totals, top link)
+- [x] Day 13, Analytics summary endpoint (totals, top link) (Nov 16)
 - [ ] Day 14, Cache TTL + invalidation on delete
 - [ ] Day 15, Load-test script + real benchmark numbers
 - [ ] Day 16, System-design write-up (`docs/system-design.md`)
@@ -179,4 +182,18 @@ pytest
   between pages; cursor pagination is the next step once the table
   grows. The default page size is 20 and the max is 100, and a page
   past the end returns an empty list instead of an error.
+- Analytics summary: the totals come from SQL aggregates, `COUNT(*)`
+  for total and live links and `SUM(clicks)` for total clicks, so the
+  endpoint loads no rows. The top link uses the same ranking as
+  `/api/stats/top` (most clicks, ties to the oldest link), so the two
+  endpoints always agree. Live means `is_active = 1` and unexpired,
+  the same filter as top links; total_links counts every row, expired
+  and deactivated included, matching the list-links management view.
+  total_clicks is `SUM(urls.clicks)`, the same cheap counter the
+  per-link stats read, so it agrees with `/api/stats`; it is not a
+  `COUNT(*)` over `click_events`, though the two agree as long as every
+  redirect increments both. top_link is null when no live link exists,
+  so an empty service still has a valid summary. The route is
+  registered before `/api/stats/{code}`, like `/api/stats/top`, so the
+  literal path `summary` is not swallowed as a short code.
 

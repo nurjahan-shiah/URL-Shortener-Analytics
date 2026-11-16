@@ -1328,3 +1328,124 @@ def test_invalid_urls_do_not_consume_rate_limit():
         "/api/shorten", json={"url": "https://example.com/rate-limit-kept"}
     )
     assert r.status_code == 200
+
+
+def _summary():
+    r = client.get("/api/stats/summary")
+    assert r.status_code == 200
+    return r.json()
+
+
+def test_summary_totals_track_new_links_and_clicks():
+    before = _summary()
+
+    r = client.post(
+        "/api/shorten",
+        json={
+            "url": "https://example.com/summary-a",
+            "custom_alias": "summary-a",
+        },
+    )
+    assert r.status_code == 200
+    client.get("/summary-a", follow_redirects=False)
+
+    r = client.post(
+        "/api/shorten", json={"url": "https://example.com/summary-b"}
+    )
+    assert r.status_code == 200
+    code_b = r.json()["short_code"]
+    for _ in range(2):
+        client.get(f"/{code_b}", follow_redirects=False)
+
+    r = client.post(
+        "/api/shorten", json={"url": "https://example.com/summary-c"}
+    )
+    assert r.status_code == 200
+
+    after = _summary()
+    assert after["total_links"] == before["total_links"] + 3
+    assert after["active_links"] == before["active_links"] + 3
+    assert after["total_clicks"] == before["total_clicks"] + 3
+
+
+def test_summary_top_link_agrees_with_top_links():
+    r = client.post(
+        "/api/shorten",
+        json={
+            "url": "https://example.com/summary-top",
+            "custom_alias": "summary-top",
+        },
+    )
+    assert r.status_code == 200
+    for _ in range(10):
+        client.get("/summary-top", follow_redirects=False)
+
+    summary = _summary()
+    assert summary["top_link"] is not None
+    assert summary["top_link"]["short_code"] == "summary-top"
+    assert summary["top_link"]["long_url"] == "https://example.com/summary-top"
+    assert summary["top_link"]["clicks"] == 10
+
+    r = client.get("/api/stats/top", params={"limit": 1})
+    assert r.status_code == 200
+    assert r.json()["links"][0] == summary["top_link"]
+
+
+def test_summary_excludes_expired_and_deactivated():
+    r = client.post(
+        "/api/shorten",
+        json={
+            "url": "https://example.com/summary-expired",
+            "custom_alias": "summary-expired",
+        },
+    )
+    assert r.status_code == 200
+    for _ in range(5):
+        client.get("/summary-expired", follow_redirects=False)
+
+    r = client.post(
+        "/api/shorten",
+        json={
+            "url": "https://example.com/summary-deactivated",
+            "custom_alias": "summary-deactivated",
+        },
+    )
+    assert r.status_code == 200
+    for _ in range(3):
+        client.get("/summary-deactivated", follow_redirects=False)
+
+    before = _summary()
+
+    past = (datetime.now(timezone.utc) - timedelta(seconds=60)).isoformat()
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        "UPDATE urls SET expires_at = ? WHERE custom_alias = ?",
+        (past, "summary-expired"),
+    )
+    conn.commit()
+    conn.close()
+
+    r = client.delete("/api/links/summary-deactivated")
+    assert r.status_code == 200
+
+    after = _summary()
+    assert after["total_links"] == before["total_links"]
+    assert after["active_links"] == before["active_links"] - 2
+    assert after["total_clicks"] == before["total_clicks"]
+    assert after["top_link"] is not None
+    assert after["top_link"]["short_code"] not in (
+        "summary-expired",
+        "summary-deactivated",
+    )
+
+
+def test_summary_empty_service(monkeypatch, tmp_path):
+    monkeypatch.setattr(main_module, "DB_PATH", tmp_path / "empty.db")
+    summary = _summary()
+    assert summary == {
+        "total_links": 0,
+        "active_links": 0,
+        "total_clicks": 0,
+        "top_link": None,
+    }
+

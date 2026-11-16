@@ -12,6 +12,7 @@ return 410 afterwards.
 Day 11: list links with pagination, newest first.
 Day 12: URL validation hardening, reject unsafe or unusable targets
 with 422 before any row is written.
+Day 13: analytics summary endpoint, overall totals plus the top link.
 
 Storage is SQLite, created next to this module as urls.db on first run.
 Short codes are base62 of the row id: simple and collision-free.
@@ -603,6 +604,53 @@ def top_links(
     return {"limit": limit, "links": links}
 
 
+@app.get("/api/stats/summary")
+def analytics_summary():
+    """Return overall analytics: totals and the most-clicked live link.
+
+    total_links counts every row, live, expired and deactivated alike,
+    matching the list-links management view. active_links counts only
+    live links, the same filter as top links. total_clicks is the sum
+    of the urls.clicks counter, so it agrees with /api/stats. top_link
+    uses the same ranking as /api/stats/top (most clicks, ties to the
+    oldest link) and is null when no live link exists, so an empty
+    service still has a valid summary.
+    This route is registered before /api/stats/{code}, like
+    /api/stats/top, so the literal path is not swallowed as a code.
+    """
+    conn = _db()
+    now = datetime.now(timezone.utc).isoformat()
+    total_links = conn.execute("SELECT COUNT(*) FROM urls").fetchone()[0]
+    active_links = conn.execute(
+        "SELECT COUNT(*) FROM urls "
+        "WHERE is_active = 1 AND (expires_at IS NULL OR expires_at > ?)",
+        (now,),
+    ).fetchone()[0]
+    total_clicks = conn.execute(
+        "SELECT COALESCE(SUM(clicks), 0) FROM urls"
+    ).fetchone()[0]
+    top = conn.execute(
+        "SELECT id, long_url, clicks, custom_alias FROM urls "
+        "WHERE is_active = 1 AND (expires_at IS NULL OR expires_at > ?) "
+        "ORDER BY clicks DESC, id ASC LIMIT 1",
+        (now,),
+    ).fetchone()
+    conn.close()
+    top_link = None
+    if top is not None:
+        top_link = {
+            "short_code": top[3] if top[3] is not None else _encode(top[0]),
+            "long_url": top[1],
+            "clicks": top[2],
+        }
+    return {
+        "total_links": total_links,
+        "active_links": active_links,
+        "total_clicks": total_clicks,
+        "top_link": top_link,
+    }
+
+
 @app.get("/api/stats/{code}")
 def stats(code: str):
     conn = _db()
@@ -691,6 +739,7 @@ def per_day_stats(
         "total_clicks": sum(counts.values()),
         "per_day": per_day,
     }
+
 
 
 

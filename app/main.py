@@ -13,6 +13,8 @@ Day 11: list links with pagination, newest first.
 Day 12: URL validation hardening, reject unsafe or unusable targets
 with 422 before any row is written.
 Day 13: analytics summary endpoint, overall totals plus the top link.
+Day 14: cache TTL, entries expire after CACHE_TTL_SECONDS, plus
+invalidation on delete, both cached keys evicted at once.
 
 Storage is SQLite, created next to this module as urls.db on first run.
 Short codes are base62 of the row id: simple and collision-free.
@@ -20,9 +22,12 @@ Custom aliases are stored in their own column and take precedence in lookup.
 Expiry is an optional UTC timestamp per link, set at shorten time.
 Duplicate URLs reuse the existing live link, one URL maps to one code.
 Redirects are served from an in-memory LRU cache keyed by code, so a hot
-link avoids a database lookup. The database stays the source of truth:
-clicks are still incremented in SQLite on every redirect, and stats
-always read click counts from the database, never from the cache.
+link avoids a database lookup. Each entry carries a TTL, so a cached
+redirect is revalidated against the database once it ages out, and a
+deactivated link is evicted from the cache at once. The database stays
+the source of truth: clicks are still incremented in SQLite on every
+redirect, and stats always read click counts from the database, never
+from the cache.
 """
 import ipaddress
 import re
@@ -40,12 +45,18 @@ DB_PATH = Path(__file__).parent / "urls.db"
 _ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 _ALIAS_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
-# In-memory LRU cache for redirects: code -> (row id, long_url, expires_at).
-# Bounded so a flood of distinct codes cannot grow memory without limit.
-# No TTL yet, a cached entry is checked against its stored expires_at on
-# every hit, and Day 14 adds TTL plus invalidation on delete.
+# In-memory LRU cache for redirects: code -> (row id, long_url, expires_at,
+# cached_at). The cached_at stamp is a monotonic timestamp of when the
+# entry was stored, so the TTL is immune to wall-clock changes. Bounded
+# so a flood of distinct codes cannot grow memory without limit. An entry
+# whose stored expires_at has passed is evicted on hit, and an entry
+# older than the TTL is evicted on hit too, so the caller re-checks the
+# database and picks up any change made there since the entry was cached.
 CACHE_MAX_SIZE = 1000
-redirect_cache: OrderedDict[str, tuple[int, str, str | None]] = OrderedDict()
+CACHE_TTL_SECONDS = 300
+redirect_cache: OrderedDict[str, tuple[int, str, str | None, float]] = (
+    OrderedDict()
+)
 _cache_hits = 0
 _cache_misses = 0
 
@@ -53,41 +64,52 @@ app = FastAPI(title="URL Shortener with Analytics")
 
 
 def cache_stats() -> dict:
-    """Return cache size, hit/miss counts, and the configured max size."""
+    """Return cache size, hit/miss counts, max size and TTL in seconds."""
     return {
         "size": len(redirect_cache),
         "hits": _cache_hits,
         "misses": _cache_misses,
         "max_size": CACHE_MAX_SIZE,
+        "ttl_seconds": CACHE_TTL_SECONDS,
     }
 
 
 def _cache_get(code: str) -> tuple[int, str, str | None] | None:
     """Return the cached entry for a code, or None on a miss.
 
-    A hit refreshes the entry's recency. An entry whose stored expiry has
-    passed is evicted and treated as a miss, so the caller re-checks the
-    database and returns 410.
+    A hit refreshes the entry's recency. An entry older than the TTL, or
+    whose stored expiry has passed, is evicted and treated as a miss, so
+    the caller re-checks the database and returns 410 for an expired or
+    deactivated link, or re-caches the fresh row. An evicted entry counts
+    as a miss, not a hit, since no redirect was served from it.
     """
     global _cache_hits, _cache_misses
     entry = redirect_cache.get(code)
     if entry is None:
         _cache_misses += 1
         return None
-    _cache_hits += 1
+    if time.monotonic() - entry[3] > CACHE_TTL_SECONDS:
+        del redirect_cache[code]
+        _cache_misses += 1
+        return None
     expires_at = entry[2]
     if expires_at is not None and datetime.fromisoformat(
         expires_at
     ) <= datetime.now(timezone.utc):
         del redirect_cache[code]
+        _cache_misses += 1
         return None
+    _cache_hits += 1
     redirect_cache.move_to_end(code)
-    return entry
+    return entry[:3]
 
 
 def _cache_put(code: str, entry: tuple[int, str, str | None]) -> None:
-    """Store an entry, evicting the least recently used entries if full."""
-    redirect_cache[code] = entry
+    """Store an entry, stamped with the current time for its TTL.
+
+    Evicts the least recently used entries if the cache is full.
+    """
+    redirect_cache[code] = (*entry, time.monotonic())
     redirect_cache.move_to_end(code)
     while len(redirect_cache) > CACHE_MAX_SIZE:
         redirect_cache.popitem(last=False)
@@ -99,6 +121,8 @@ def _cache_invalidate(row_id: int, custom_alias: str | None) -> None:
     A link can be cached under either key, depending on which code the
     redirect used, so both are removed. Called on delete so a deactivated
     link stops redirecting at once instead of lingering in the cache.
+    Together with the TTL, this is the cache's invalidation story:
+    explicit eviction here, and revalidation once any entry ages out.
     """
     redirect_cache.pop(_encode(row_id), None)
     if custom_alias is not None:

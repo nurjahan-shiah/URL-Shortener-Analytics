@@ -375,6 +375,77 @@ def test_cache_stats_counts_hits_and_misses():
     assert after["max_size"] == main_module.CACHE_MAX_SIZE
 
 
+def test_cache_stats_reports_ttl():
+    assert cache_stats()["ttl_seconds"] == main_module.CACHE_TTL_SECONDS
+    assert cache_stats()["ttl_seconds"] > 0
+
+
+def test_cache_entry_expires_after_ttl(monkeypatch):
+    r = client.post(
+        "/api/shorten", json={"url": "https://example.com/ttl-expires"}
+    )
+    assert r.status_code == 200
+    code = r.json()["short_code"]
+
+    r = client.get(f"/{code}", follow_redirects=False)
+    assert r.status_code in (307, 308)
+    assert code in redirect_cache
+
+    # The database row is gone, so only a live cache entry could serve it.
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("DELETE FROM urls WHERE id = ?", (redirect_cache[code][0],))
+    conn.commit()
+    conn.close()
+
+    # Within the TTL the stale entry still serves the redirect.
+    r = client.get(f"/{code}", follow_redirects=False)
+    assert r.status_code in (307, 308)
+
+    # Once the TTL is zero the entry is treated as a miss and evicted,
+    # and the re-check against the database finds no row, so 404.
+    monkeypatch.setattr(main_module, "CACHE_TTL_SECONDS", 0)
+    before = cache_stats()
+    r = client.get(f"/{code}", follow_redirects=False)
+    assert r.status_code == 404
+    assert code not in redirect_cache
+    after = cache_stats()
+    assert after["misses"] == before["misses"] + 1
+    assert after["hits"] == before["hits"]
+
+
+def test_stale_cache_entry_revalidates_from_database(monkeypatch):
+    r = client.post(
+        "/api/shorten", json={"url": "https://example.com/ttl-old-target"}
+    )
+    assert r.status_code == 200
+    code = r.json()["short_code"]
+
+    r = client.get(f"/{code}", follow_redirects=False)
+    assert r.status_code in (307, 308)
+    assert redirect_cache[code][1] == "https://example.com/ttl-old-target"
+
+    # Change the target in the database after the entry was cached.
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute(
+        "UPDATE urls SET long_url = ? WHERE id = ?",
+        ("https://example.com/ttl-new-target", redirect_cache[code][0]),
+    )
+    conn.commit()
+    conn.close()
+
+    # Within the TTL the old target is still served from the cache.
+    r = client.get(f"/{code}", follow_redirects=False)
+    assert r.headers["location"] == "https://example.com/ttl-old-target"
+
+    # Once the entry ages out it is revalidated against the database,
+    # so the redirect follows the new target and the cache is refreshed.
+    monkeypatch.setattr(main_module, "CACHE_TTL_SECONDS", 0)
+    r = client.get(f"/{code}", follow_redirects=False)
+    assert r.status_code in (307, 308)
+    assert r.headers["location"] == "https://example.com/ttl-new-target"
+    assert redirect_cache[code][1] == "https://example.com/ttl-new-target"
+
+
 def test_shorten_rate_limit_blocks_after_limit(monkeypatch):
     monkeypatch.setattr(main_module, "RATE_LIMIT_MAX_REQUESTS", 3)
 
@@ -1029,6 +1100,25 @@ def test_deactivate_evicts_cached_redirect():
     assert "deactivate-cached" not in redirect_cache
 
     r = client.get("/deactivate-cached", follow_redirects=False)
+    assert r.status_code == 410
+
+
+def test_deactivate_evicts_cached_generated_code():
+    r = client.post(
+        "/api/shorten",
+        json={"url": "https://example.com/deactivate-cached-generated"},
+    )
+    assert r.status_code == 200
+    code = r.json()["short_code"]
+
+    r = client.get(f"/{code}", follow_redirects=False)
+    assert r.status_code in (307, 308)
+    assert code in redirect_cache
+
+    assert client.delete(f"/api/links/{code}").status_code == 200
+    assert code not in redirect_cache
+
+    r = client.get(f"/{code}", follow_redirects=False)
     assert r.status_code == 410
 
 

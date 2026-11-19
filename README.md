@@ -5,7 +5,7 @@ The point is not just a working shortener, it's the design decisions, trade-offs
 and measurements recorded along the way, so you can talk about them in an interview.
 
 **Status:** In progress, one feature per day, pushed daily.
-Day 13 is done (Nov 16, 2026). The project is finished when every item below is
+Day 14 is done (Nov 18, 2026). The project is finished when every item below is
 checked off, which should be around Nov 19, 2026 if no day is missed.
 
 ## What it does so far
@@ -23,7 +23,10 @@ checked off, which should be around Nov 19, 2026 if no day is missed.
   further requests get 429 with a `Retry-After` header
 - `GET /{code}`, redirects to the original URL and records a click
 - `GET /{code}` for a hot link is served from an in-memory LRU cache, so the
-  redirect avoids a database lookup while clicks are still counted in SQLite
+  redirect avoids a database lookup while clicks are still counted in SQLite;
+  each cached entry lives at most 300 seconds, then it is revalidated
+  against the database, and deactivating a link evicts it from the cache
+  at once, so a deleted link stops redirecting immediately
 - `GET /{code}` for an expired link returns 410 Gone, and the click is not counted
 - `GET /{code}` records a click event (UTC timestamp, referrer from the
   `Referer` header) in the `click_events` table on every redirect
@@ -72,7 +75,7 @@ pytest
 - [x] Day 11, List links with pagination (Nov 14)
 - [x] Day 12, URL validation hardening + extra tests (Nov 15)
 - [x] Day 13, Analytics summary endpoint (totals, top link) (Nov 16)
-- [ ] Day 14, Cache TTL + invalidation on delete
+- [x] Day 14, Cache TTL + invalidation on delete (Nov 18)
 - [ ] Day 15, Load-test script + real benchmark numbers
 - [ ] Day 16, System-design write-up (`docs/system-design.md`)
 - [ ] Day 17, Final polish: interview talking points, cleanup, project complete
@@ -115,9 +118,15 @@ pytest
   path only. A hit still writes the click to the database, and stats always
   read click counts from the database, so the cache can never serve stale
   analytics. The cached entry carries `expires_at`, checked on every hit,
-  so an expired link is evicted instead of served. No TTL yet, and a row
-  changed in the database after caching is not picked up until eviction;
-  Day 14 adds TTL plus invalidation on delete.
+  so an expired link is evicted instead of served. Each entry also carries
+  a monotonic `cached_at` stamp and a 300-second TTL, checked on every
+  hit, so a row changed in the database after caching is picked up once
+  the entry ages out, and a stale entry counts as a miss, not a hit.
+  Deleting a link evicts both cached keys at once, the generated code and
+  the custom alias, so a deactivated link stops redirecting immediately
+  instead of lingering until its TTL runs out. A 300-second TTL bounds
+  how long a wrong redirect can be served to five minutes; a shorter TTL
+  would revalidate sooner at the cost of more database lookups.
 - Rate limiting: `POST /api/shorten` only, 10 requests per minute per IP,
   sliding window over monotonic timestamps kept in memory. Over the limit
   returns 429 with a `Retry-After` header in seconds. The IP is the first

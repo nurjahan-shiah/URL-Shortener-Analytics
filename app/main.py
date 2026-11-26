@@ -15,6 +15,9 @@ with 422 before any row is written.
 Day 13: analytics summary endpoint, overall totals plus the top link.
 Day 14: cache TTL, entries expire after CACHE_TTL_SECONDS, plus
 invalidation on delete, both cached keys evicted at once.
+Day 15: load-test script (scripts/load_test.py) plus a URL_SHORTENER_DB
+override, so the benchmark runs against a scratch database instead of
+the real urls.db.
 
 Storage is SQLite, created next to this module as urls.db on first run.
 Short codes are base62 of the row id: simple and collision-free.
@@ -30,6 +33,7 @@ redirect, and stats always read click counts from the database, never
 from the cache.
 """
 import ipaddress
+import os
 import re
 import sqlite3
 import time
@@ -41,7 +45,14 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field, HttpUrl, field_validator
 
-DB_PATH = Path(__file__).parent / "urls.db"
+# The database lives next to this module as urls.db by default. Setting
+# URL_SHORTENER_DB points it elsewhere instead, which is how the load
+# test (scripts/load_test.py) runs its benchmark against a scratch
+# database without touching the real one. Tests can do the same by
+# monkeypatching this name, as test_summary_empty_service does.
+DB_PATH = Path(
+    os.environ.get("URL_SHORTENER_DB") or Path(__file__).parent / "urls.db"
+)
 _ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 _ALIAS_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 

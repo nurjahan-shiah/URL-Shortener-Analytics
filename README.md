@@ -5,8 +5,8 @@ The point is not just a working shortener, it's the design decisions, trade-offs
 and measurements recorded along the way, so you can talk about them in an interview.
 
 **Status:** In progress, one feature per day, pushed daily.
-Day 14 is done (Nov 18, 2026). The project is finished when every item below is
-checked off, which should be around Nov 19, 2026 if no day is missed.
+Day 15 is done (Nov 26, 2026). The project is finished when every item below is
+checked off, which should be around Nov 27, 2026 if no day is missed.
 
 ## What it does so far
 - `POST /api/shorten`, takes a long URL, returns a short code
@@ -61,6 +61,30 @@ uvicorn app.main:app
 pytest
 ```
 
+## Benchmarks
+Run the load test yourself. It starts its own server on a scratch
+database, so it never touches the real `urls.db`:
+```bash
+python scripts/load_test.py --serve
+```
+Results from Nov 20, 2026, on this VM, one uvicorn worker, SQLite,
+20 seeded links, 2000 redirects at concurrency 20 and 200 shortens
+at concurrency 10 (a repeat run gave the same shape: redirects
+301 req/s, p50 44 ms, p95 148 ms):
+- Redirects: 289 req/s, mean 60 ms, p50 46 ms, p95 153 ms, p99 228 ms,
+  max 323 ms; 2000 of 2000 ok, all 307
+- Shortens: mean 28 ms, p50 23 ms, p95 67 ms, p99 118 ms, max 144 ms;
+  200 of 200 ok, all 200
+- Overall: 318 req/s over 6.91 s
+
+What the numbers mean: redirects are slower than shortens even though
+the redirect is served from the in-memory cache, because every redirect
+still writes to SQLite twice (the click counter and the click event),
+and SQLite serialises those writes under concurrency, which is what
+the p95 of 153 ms shows. The cache saves the read, not the write, so
+the write path is the bottleneck to fix next, for example by batching
+click writes or moving them off the redirect path.
+
 ## Daily build plan (one feature + tests per day)
 - [x] Day 1, Core API: shorten, redirect, click stats (Nov 3)
 - [x] Day 2, Custom aliases (user-chosen code, conflict returns 409) (Nov 4)
@@ -76,7 +100,7 @@ pytest
 - [x] Day 12, URL validation hardening + extra tests (Nov 15)
 - [x] Day 13, Analytics summary endpoint (totals, top link) (Nov 16)
 - [x] Day 14, Cache TTL + invalidation on delete (Nov 18)
-- [ ] Day 15, Load-test script + real benchmark numbers
+- [x] Day 15, Load-test script + real benchmark numbers (Nov 26)
 - [ ] Day 16, System-design write-up (`docs/system-design.md`)
 - [ ] Day 17, Final polish: interview talking points, cleanup, project complete
 
@@ -205,4 +229,20 @@ pytest
   so an empty service still has a valid summary. The route is
   registered before `/api/stats/{code}`, like `/api/stats/top`, so the
   literal path `summary` is not swallowed as a short code.
+- Load testing: `scripts/load_test.py` hammers a running server with
+  two scenarios, a redirect storm over seeded links and a shorten
+  load, and reports throughput plus mean, p50, p95, p99 and max
+  latency. The shorten scenario sends each request from a different
+  fake client IP (`X-Forwarded-For`), because the limiter is per IP
+  and one IP would measure the limiter, not the handler. The script
+  can start its own server (`--serve`) on a scratch database via the
+  `URL_SHORTENER_DB` environment variable, so benchmarking never
+  pollutes the real `urls.db`; the scratch database is deleted when
+  the run finishes. The clients are built with `trust_env=False`, so
+  proxy settings never apply to local traffic, and because some
+  environments set a `no_proxy` list (a bare `[::1]` entry) that
+  httpx cannot parse when it reads proxy settings from the env.
+  Real numbers are in the Benchmarks section above: the headline is
+  that redirects are slower than shortens because every redirect
+  writes to SQLite twice, so the cache saves the read, not the write.
 

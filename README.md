@@ -5,8 +5,8 @@ The point is not just a working shortener, it's the design decisions, trade-offs
 and measurements recorded along the way, so you can talk about them in an interview.
 
 **Status:** In progress, one feature per day, pushed daily.
-Day 15 is done (Nov 26, 2026). The project is finished when every item below is
-checked off, which should be around Nov 27, 2026 if no day is missed.
+Day 16 is done (Nov 28, 2026). The project is finished when every item below is
+checked off, which should be around Nov 29, 2026 if no day is missed.
 
 ## What it does so far
 - `POST /api/shorten`, takes a long URL, returns a short code
@@ -85,6 +85,12 @@ the p95 of 153 ms shows. The cache saves the read, not the write, so
 the write path is the bottleneck to fix next, for example by batching
 click writes or moving them off the redirect path.
 
+## System design
+The full design write-up is in [docs/system-design.md](docs/system-design.md):
+architecture, API, data model, how each piece works, failure modes,
+the measured numbers above, and what changes at 10x and 100x traffic,
+in the order the measurements say to do them.
+
 ## Daily build plan (one feature + tests per day)
 - [x] Day 1, Core API: shorten, redirect, click stats (Nov 3)
 - [x] Day 2, Custom aliases (user-chosen code, conflict returns 409) (Nov 4)
@@ -101,7 +107,7 @@ click writes or moving them off the redirect path.
 - [x] Day 13, Analytics summary endpoint (totals, top link) (Nov 16)
 - [x] Day 14, Cache TTL + invalidation on delete (Nov 18)
 - [x] Day 15, Load-test script + real benchmark numbers (Nov 26)
-- [ ] Day 16, System-design write-up (`docs/system-design.md`)
+- [x] Day 16, System-design write-up (`docs/system-design.md`) (Nov 28)
 - [ ] Day 17, Final polish: interview talking points, cleanup, project complete
 
 ## Design decisions (log them here as you go)
@@ -245,4 +251,12 @@ click writes or moving them off the redirect path.
   Real numbers are in the Benchmarks section above: the headline is
   that redirects are slower than shortens because every redirect
   writes to SQLite twice, so the cache saves the read, not the write.
+- System design: the full write-up lives in `docs/system-design.md`
+  (Day 16), written after the system was built and measured, so every
+  claim in it points at code and numbers that exist in this repo. It
+  covers the architecture, the two-table data model, why short codes
+  are base62 of the row id, why redirects return 307 instead of 301,
+  the cache TTL and invalidation rules, the failure modes, and what
+  changes at 10x and 100x traffic, in the order the measurements say
+  to do them, starting with moving click writes off the redirect path.
 
